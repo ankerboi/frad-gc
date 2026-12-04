@@ -490,7 +490,3 @@ jobs:
 
             gh release upload "$TAG" --repo "$REPO" "${files[@]}" --clobber
           fi
-
-
-
-fun test
