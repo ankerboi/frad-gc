@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-frad-mod  (single file): inventory editor + login / friends / matchmaking.
+frad-gc  (single file): inventory editor + login / friends / matchmaking.
 
-Run:  python frad-mod.py
+Run:  python frad-gc.py
 Needed packages (pillow) are installed automatically on first run.
 """
 
@@ -32,7 +32,7 @@ def _auto_install(reqs):
     missing = [pkg for mod, pkg in reqs.items() if importlib.util.find_spec(mod) is None]
     if not missing or getattr(sys, "frozen", False):
         return
-    print("frad-mod: installing missing packages:", ", ".join(missing))
+    print("frad-gc: installing missing packages:", ", ".join(missing))
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     base = [sys.executable, "-m", "pip", "install", "--disable-pip-version-check", *missing]
     for extra in ([], ["--user"], ["--user", "--break-system-packages"]):
@@ -746,7 +746,7 @@ def bordered(parent, **pack_kw):
 class CSGOEditor(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("frad-mod")
+        self.title("frad-gc")
         self.configure(bg=BG)
         self.geometry("920x520")
         self.resizable(False, False)
@@ -2634,7 +2634,7 @@ class LoginScreen(tk.Frame):
         self.app, self.on_done = app, on_done
         box = tk.Frame(self, bg=BG)
         box.place(relx=0.5, rely=0.45, anchor="center")
-        tk.Label(box, text="frad-mod", bg=BG, fg=S_TEXT, font=("Segoe UI", 20, "bold")).pack()
+        tk.Label(box, text="frad-gc", bg=BG, fg=S_TEXT, font=("Segoe UI", 20, "bold")).pack()
         tk.Label(box, text="Choose a username", bg=BG, fg=S_MUTED, font=F).pack(pady=(2, 14))
         self.var = tk.StringVar()
         e = tk.Entry(box, textvariable=self.var, width=40, bg=BG, fg=S_TEXT, insertbackground=S_TEXT,
@@ -3164,7 +3164,7 @@ class Social:
             inv = None
         path = filedialog.asksaveasfilename(
             title="Export save data", defaultextension=".json", initialfile="frad-save.json",
-            filetypes=[("frad-mod save", "*.json")])
+            filetypes=[("frad-gc save", "*.json")])
         if not path:
             return "", True
         servers = None
@@ -3194,7 +3194,7 @@ class Social:
     def import_save(self):
         from tkinter import filedialog
         path = filedialog.askopenfilename(
-            title="Import save data", filetypes=[("frad-mod save", "*.json"), ("All files", "*.*")])
+            title="Import save data", filetypes=[("frad-gc save", "*.json"), ("All files", "*.*")])
         if not path:
             return "", True
         try:
@@ -3203,7 +3203,7 @@ class Social:
             soc = data["social"]
             assert data.get("frad_save") == 1 and isinstance(soc, dict)
         except Exception:
-            return "That isn't a valid frad-mod save file.", False
+            return "That isn't a valid frad-gc save file.", False
         d = self.store.d
         me = self._clean_rec(soc.get("me")) or d.get("me")
         d["me"] = me
