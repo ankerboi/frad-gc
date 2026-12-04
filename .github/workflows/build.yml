@@ -21,176 +21,24 @@ jobs:
     - name: Test the GCMM coordinator
       run: python3 -m unittest discover -s examples/gcmm -p test_coordinator.py -v
 
-  frad-gc-app:
-    # The Python/tkinter frad-gc app (frad-gc/frad-gc.py), frozen into a single
-    # windowed .exe with its logo and tab images bundled.
-    runs-on: windows-latest
-    timeout-minutes: 20
-    steps:
-    - uses: actions/checkout@v4
-
-    - uses: actions/setup-python@v5
-      with:
-        python-version: "3.12"
-
-    - name: Install build dependencies
-      shell: pwsh
-      run: |
-        python -m pip install --upgrade pip
-        python -m pip install pyinstaller pillow
-
-    - name: Syntax check
-      shell: pwsh
-      run: python -m py_compile frad-gc/frad-gc.py
-
-    - name: Build frad-gc.exe
-      shell: pwsh
-      run: |
-        pyinstaller --noconfirm --clean --onefile --windowed `
-          --name frad-gc `
-          --icon frad-gc/logo.ico `
-          --add-data "frad-gc/logo.ico;." `
-          --add-data "frad-gc/agent.png;." `
-          --add-data "frad-gc/equiped.png;." `
-          --add-data "frad-gc/gloves.png;." `
-          --add-data "frad-gc/knife.png;." `
-          --distpath dist `
-          frad-gc/frad-gc.py
-        if (-not (Test-Path dist/frad-gc.exe)) { throw "frad-gc.exe was not produced" }
-        Get-ChildItem dist
-
-    - name: Zip artifact
-      shell: pwsh
-      run: |
-        Compress-Archive -Path dist/frad-gc.exe -DestinationPath frad-gc-windows.zip -Force
-        Get-ChildItem frad-gc-windows.zip
-
-    - name: Upload artifact
-      uses: actions/upload-artifact@v4
-      with:
-        name: artifact-frad-gc-windows
-        path: frad-gc-windows.zip
-
   build:
+    # Windows only. The frad-gc app is built in this job too, so it ships
+    # inside the same zip as the csgo_gc files.
     runs-on: ${{ matrix.os }}
-
-    env:
-      SCCACHE_GHA_ENABLED: "true"
 
     strategy:
       matrix:
-        # The Linux job must not use the ubuntu-latest alias: that alias is
-        # migrated gradually and silently changes the glibc the release
-        # artifacts are linked against, which raises the minimum glibc required
-        # at run time (issue #143). It must not pin ubuntu-22.04 either, because
-        # that image began deprecation on 2026-09-17 and is retired on
-        # 2027-04-17. Instead the job runs on a current runner and does the
-        # actual build inside a pinned ubuntu:22.04 container, which fixes the
-        # glibc floor at 2.34 independently of the host image.
-        os: [ubuntu-24.04, macos-15, windows-latest]
+        os: [windows-latest]
         build_type: [Release]
-        include:
-          # platform is the runtime the artifact targets, not the machine that
-          # builds it. It names the artifact and keys the vcpkg cache, so it
-          # must stay stable when the runner image changes.
-          #
-          # container_image is pinned to a digest, not the moving :22.04 tag,
-          # so a rebuild of the same commit uses byte-identical build tooling.
-          # Bumping the digest is a deliberate act: update container_digest and
-          # the cache key follows automatically because it is derived from it.
-          - os: ubuntu-24.04
-            container_image: ubuntu@sha256:e0f80c829509ef4df9e76bd8944eb7b8ec25cbb379b112a7f9448b2c77a77c9b
-            container_digest: sha256:e0f80c829509ef4df9e76bd8944eb7b8ec25cbb379b112a7f9448b2c77a77c9b
-            platform: ubuntu-22.04
 
     steps:
     - uses: actions/checkout@v4
 
-    # sccache only for the native builds. The Linux build runs in a container
-    # with its own glibc, so a host-provided sccache/PATH cannot be used there.
-    - if: matrix.os == 'macos-15'
-      name: Run sccache-cache
-      uses: mozilla-actions/sccache-action@v0.0.9
-
-    - if: matrix.os != 'ubuntu-24.04'
-      name: Setup vcpkg
+    - name: Setup vcpkg
       uses: lukka/run-vcpkg@v11
       with:
         vcpkgDirectory: '${{ github.workspace }}/vcpkg'
         doNotCache: true # cache vcpkg_installed ourselves instead
-
-    # vcpkg must be bootstrapped by the container's own toolchain. A binary
-    # bootstrapped on the ubuntu-24.04 host needs glibc 2.39 and would fail
-    # inside the glibc 2.35 container.
-    - if: matrix.os == 'ubuntu-24.04'
-      name: Setup vcpkg (Linux container)
-      run: |
-        docker run --rm \
-          -v "${{ github.workspace }}:${{ github.workspace }}" \
-          -w "${{ github.workspace }}" \
-          -e HOST_UID="$(id -u)" \
-          -e HOST_GID="$(id -g)" \
-          "${{ matrix.container_image }}" \
-          bash -euo pipefail -c '
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update
-            apt-get install --yes --no-install-recommends \
-              git curl zip unzip tar ca-certificates build-essential
-
-            if [ ! -d vcpkg/.git ]; then
-              git clone https://github.com/microsoft/vcpkg.git vcpkg
-            fi
-
-            # Check out the baseline pinned in vcpkg.json. The macOS and
-            # Windows jobs get this for free because run-vcpkg reads the
-            # manifest and checks out its builtin-baseline, but this job clones
-            # vcpkg directly and would otherwise build whatever master happens
-            # to be. That made the vcpkg commit in the cache key drift every
-            # day (one run per new upstream commit), so the Linux cache missed
-            # even when nothing in this repository or the container changed.
-            # Pinning also matches what the other two hosts compile against.
-            baseline="$(sed -n "s/.*\"builtin-baseline\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" vcpkg.json | head -n 1)"
-            if [ -z "$baseline" ]; then
-              echo "vcpkg.json has no builtin-baseline; refusing to build against moving master" >&2
-              exit 1
-            fi
-            git -C vcpkg -c advice.detachedHead=false checkout --force "$baseline"
-
-            if [ -f vcpkg/bootstrap-vcpkg.sh ]; then
-              ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
-            fi
-
-            # Hand the clone back to the runner user. Git refuses to read a
-            # repository owned by another user ("dubious ownership"), so the
-            # host-side "Get vcpkg commit" step would fail while this stays
-            # root-owned.
-            chown -R "${HOST_UID}:${HOST_GID}" vcpkg
-
-            # Record the exact build toolchain so the cache key can include it.
-            # The image digest alone does not pin apt: a fixed image still
-            # pulls whatever the archive currently serves. Hashing the resolved
-            # versions gives an immutable identity for those inputs without
-            # hardcoding version numbers.
-            #
-            # Only query packages this step actually installs; cmake and
-            # ninja-build arrive in the build step. dpkg-query exits non-zero
-            # for a missing package, and with -e that would abort the step.
-            #
-            # The dpkg format string below is double quoted on purpose. This
-            # whole payload is already inside the single quotes of the
-            # `bash -c` argument, so a nested single quote would end the payload
-            # early: the inner bash would receive -f==n, ${Package} and
-            # ${Version} would be expanded to nothing by the outer shell, and
-            # .toolchain-id would hold six copies of the literal "=n" with no
-            # version numbers. That made the toolchain hash a constant
-            # (604942d5..., identical on every run), so the key looked like it
-            # covered apt when it covered nothing. Escaping the dollar signs
-            # keeps them intact for dpkg to substitute.
-            for pkg in build-essential gcc g++ libc6 libc6-dev binutils; do
-              dpkg-query -W -f="\${Package}=\${Version}\n" "$pkg" || true
-            done | sort > .toolchain-id
-            chown "${HOST_UID}:${HOST_GID}" .toolchain-id
-          '
 
     - name: Get vcpkg commit
       id: vcpkg-commit
@@ -207,132 +55,15 @@ jobs:
       shell: bash
       run: echo "version=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
 
-    # Hash the resolved apt toolchain so the cache key covers inputs the image
-    # digest does not pin. macOS has no such file and keeps keying on the
-    # runner image version.
-    - name: Get Linux toolchain identity
-      id: toolchain
-      shell: bash
-      run: |
-        f='${{ github.workspace }}/.toolchain-id'
-        if [ -f "$f" ]; then
-          echo "id=$(sha256sum "$f" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-        else
-          echo "id=none" >> "$GITHUB_OUTPUT"
-        fi
-
     - name: Cache vcpkg installed packages
       uses: actions/cache@v4
       with:
-        path: |
-          ${{ github.workspace }}/build/vcpkg_installed
-          ${{ github.workspace }}/build_ds/vcpkg_installed
-        # Linux keys on the target platform, the pinned image digest and the
-        # resolved toolchain hash; macOS and Windows keep keying on the runner
-        # image version.
-        #
-        # Linux builds its dependencies inside a digest-pinned ubuntu:22.04
-        # container, which does not change when GitHub rolls ubuntu-24.04, so
-        # tying that key to ImageVersion would throw away a warm cache on every
-        # runner bump and force a full ~45 minute source rebuild of
-        # mbedtls/abseil/protobuf. The digest covers the base image; the
-        # toolchain hash covers apt, which the digest does not pin because a
-        # fixed image still installs whatever the archive currently serves.
-        #
-        # macOS is the opposite: a runner update does change the Xcode/SDK and
-        # the libraries must be rebuilt, so keep the image version there.
-        #
-        # The "||" is load bearing: the Linux matrix row sets platform and so
-        # never reads the runner image version, while the macOS row leaves it
-        # unset and falls back to the image version. Do not replace this with
-        # matrix.os or with an unconditional image version. matrix.os is always
-        # set, so the fallback would silently stop applying and the Linux key
-        # would change on every runner image roll even though its digest-pinned
-        # container did not.
-        #
-        # triplets/ is hashed for the same reason as overlays/: an overlay
-        # triplet (for example a different macOS deployment target) changes
-        # what gets built, so it must invalidate the cache. Both patterns are
-        # allowed to match nothing, which keeps the keys of the hosts that do
-        # not use them unchanged.
-        key: vcpkg-${{ matrix.platform || steps.runner-image.outputs.version }}-${{ matrix.container_digest || 'host-image' }}-${{ steps.toolchain.outputs.id }}-${{ steps.vcpkg-commit.outputs.sha }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'overlays/**', 'triplets/**') }}
-        # Keep the fallback. Its prefix already pins platform, container digest,
-        # toolchain hash and vcpkg commit, so it can only ever match a cache
-        # built by the same environment; it fires when the manifest, overlay or
-        # triplet hash changes, which is exactly when reusing the unchanged
-        # packages and rebuilding only the rest is the point.
-        #
-        # A stale entry is safe: vcpkg records the ABI of every installed
-        # package in vcpkg_installed/vcpkg/status and recomputes it on install,
-        # so a package restored with a different ABI is rebuilt instead of
-        # trusted. The fallback therefore cannot smuggle wrong binaries into a
-        # build; it only saves the packages that are still identical.
+        path: ${{ github.workspace }}/build/vcpkg_installed
+        key: vcpkg-windows-${{ steps.runner-image.outputs.version }}-${{ steps.vcpkg-commit.outputs.sha }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'overlays/**', 'triplets/**') }}
         restore-keys: |
-          vcpkg-${{ matrix.platform || steps.runner-image.outputs.version }}-${{ matrix.container_digest || 'host-image' }}-${{ steps.toolchain.outputs.id }}-${{ steps.vcpkg-commit.outputs.sha }}-
+          vcpkg-windows-${{ steps.runner-image.outputs.version }}-${{ steps.vcpkg-commit.outputs.sha }}-
 
-    # Run the Linux build inside the pinned Ubuntu 22.04 container so the
-    # artifacts keep the GLIBC_2.34 floor regardless of the runner image.
-    - if: matrix.os == 'ubuntu-24.04'
-      name: Build Linux (ubuntu:22.04 container)
-      run: |
-        docker run --rm \
-          -v "${{ github.workspace }}:${{ github.workspace }}" \
-          -w "${{ github.workspace }}" \
-          -e CI=true \
-          -e VCPKG_DEFAULT_BINARY_CACHE=/tmp/vcpkg-bincache \
-          -e VCPKG_ROOT="${{ github.workspace }}/vcpkg" \
-          -e HOST_UID="$(id -u)" \
-          -e HOST_GID="$(id -g)" \
-          "${{ matrix.container_image }}" \
-          bash -euo pipefail -c '
-            export DEBIAN_FRONTEND=noninteractive
-            apt-get update
-            apt-get install --yes --no-install-recommends \
-              build-essential cmake ninja-build git curl zip unzip tar \
-              pkg-config ca-certificates gcc-multilib g++-multilib
-
-            mkdir -p "${VCPKG_DEFAULT_BINARY_CACHE}" "${{ github.workspace }}/release"
-
-            cmake -B "${{ github.workspace }}/build" -G Ninja \
-              -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-              -S "${{ github.workspace }}" \
-              -DOUTDIR="${{ github.workspace }}/release" \
-              -DCMAKE_TOOLCHAIN_FILE="${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-              -DVCPKG_TARGET_TRIPLET=x64-linux \
-              -DBUILD_TESTING=ON
-            cmake --build "${{ github.workspace }}/build" --config ${{ matrix.build_type }}
-            ctest --test-dir "${{ github.workspace }}/build" --output-on-failure
-
-            cmake -B "${{ github.workspace }}/build_ds" -G Ninja \
-              -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
-              -S "${{ github.workspace }}" \
-              -DCMAKE_C_FLAGS=-m32 -DCMAKE_CXX_FLAGS=-m32 -DCMAKE_ASM_FLAGS=-m32 \
-              -DOUTDIR="${{ github.workspace }}/release" \
-              -DCMAKE_TOOLCHAIN_FILE="${VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" \
-              -DVCPKG_TARGET_TRIPLET=x86-linux
-            cmake --build "${{ github.workspace }}/build_ds" --config ${{ matrix.build_type }} \
-              --target srcds csgo_gc game_types_tests
-            ctest --test-dir "${{ github.workspace }}/build_ds" --output-on-failure \
-              -R "^game_types_tests$"
-
-            # The container runs as root; hand the workspace back to the runner
-            # user so the later Package/upload steps can write to it.
-            chown -R "${HOST_UID}:${HOST_GID}" \
-              "${{ github.workspace }}/build" \
-              "${{ github.workspace }}/build_ds" \
-              "${{ github.workspace }}/release"
-          '
-
-    - if: matrix.os == 'macos-15'
-      name: Build macOS
-      run: |
-        mkdir ${{ github.workspace }}/release
-        cmake -B ${{ github.workspace }}/build -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -S ${{ github.workspace }} -DCMAKE_OSX_ARCHITECTURES=x86_64 -DFUNCHOOK_CPU=x86 -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DOUTDIR=${{ github.workspace }}/release -DCMAKE_TOOLCHAIN_FILE=${{ env.VCPKG_ROOT }}/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-osx -DBUILD_TESTING=ON
-        cmake --build ${{ github.workspace }}/build --config ${{ matrix.build_type }}
-        ctest --test-dir ${{ github.workspace }}/build --build-config ${{ matrix.build_type }} --output-on-failure
-
-    - if: matrix.os == 'windows-latest'
-      name: Build Windows
+    - name: Build Windows
       shell: pwsh
       run: |
         New-Item -ItemType Directory -Force -Path "${{ github.workspace }}/release"
@@ -352,43 +83,31 @@ jobs:
           --build-config ${{ matrix.build_type }} `
           --output-on-failure
 
-    # Guard against the regression that caused issue #143: a build that
-    # silently picks up the i386 GLIBC_ABI_GNU_TLS dependency raises the
-    # runtime glibc floor to 2.42 and makes the artifact refuse to load on
-    # Ubuntu 24.04. The tag is a safety assertion (see CMakeLists.txt), so it
-    # must not appear in anything we ship. Fail rather than publish it.
-    - if: matrix.os == 'ubuntu-24.04'
-      name: Verify release ELF glibc tags
-      shell: bash
-      run: |
-        set -euo pipefail
-        status=0
-        found=0
-        while IFS= read -r -d '' f; do
-          # Only inspect ELF files; the release dir also holds text and config.
-          magic="$(head -c 4 "$f" | od -An -tx1 | tr -d '[:space:]')"
-          if [ "$magic" != "7f454c46" ]; then
-            continue
-          fi
-          found=$((found + 1))
-          if ! readelf --version-info "$f" > /tmp/vi.txt 2>/tmp/vi.err; then
-            echo "::error file=$f::readelf failed to inspect ELF version info"
-            cat /tmp/vi.err
-            status=1
-            continue
-          fi
-          if grep -q 'GLIBC_ABI_GNU_TLS' /tmp/vi.txt; then
-            echo "::error file=$f::requires GLIBC_ABI_GNU_TLS, which raises the glibc floor to 2.42"
-            status=1
-          fi
-        done < <(find "${{ github.workspace }}/release" -type f -print0)
+    # frad-gc (Python/tkinter app, frad-gc/frad-gc.py) frozen into one windowed
+    # .exe with its logo and tab images bundled, then put in the release folder
+    # so it lands in the zip.
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
 
-        if [ "$found" -eq 0 ]; then
-          echo "::error::no ELF files found under release/"
-          exit 1
-        fi
-        echo "inspected ${found} ELF file(s)"
-        exit $status
+    - name: Build frad-gc.exe
+      shell: pwsh
+      run: |
+        python -m pip install --upgrade pip
+        python -m pip install pyinstaller pillow
+        python -m py_compile frad-gc/frad-gc.py
+        pyinstaller --noconfirm --clean --onefile --windowed `
+          --name frad-gc `
+          --icon frad-gc/logo.ico `
+          --add-data "frad-gc/logo.ico;." `
+          --add-data "frad-gc/agent.png;." `
+          --add-data "frad-gc/equiped.png;." `
+          --add-data "frad-gc/gloves.png;." `
+          --add-data "frad-gc/knife.png;." `
+          --distpath dist `
+          frad-gc/frad-gc.py
+        if (-not (Test-Path dist/frad-gc.exe)) { throw "frad-gc.exe was not produced" }
+        Copy-Item dist/frad-gc.exe "${{ github.workspace }}/release/frad-gc.exe"
 
     - name: Package
       shell: bash
@@ -405,37 +124,21 @@ jobs:
         cp $GITHUB_WORKSPACE/examples/gc_loot_lists.txt $GITHUB_WORKSPACE/release/csgo_gc/
         cp $GITHUB_WORKSPACE/examples/unusual_loot_lists.txt $GITHUB_WORKSPACE/release/csgo_gc/
 
-        # Collect licenses installed by vcpkg from each target build tree.
-        case "${{ matrix.os }}" in
-          ubuntu-24.04)
-            VCPKG_SHARES=(
-              "$GITHUB_WORKSPACE/build/vcpkg_installed/x64-linux/share"
-              "$GITHUB_WORKSPACE/build_ds/vcpkg_installed/x86-linux/share"
-            )
-            ;;
-          macos-15)
-            VCPKG_SHARES=("$GITHUB_WORKSPACE/build/vcpkg_installed/x64-osx/share")
-            ;;
-          windows-latest)
-            VCPKG_SHARES=("$GITHUB_WORKSPACE/build/vcpkg_installed/x86-windows-static/share")
-            ;;
-        esac
-
-        for vcpkg_share in "${VCPKG_SHARES[@]}"; do
-          [ -d "$vcpkg_share" ] || continue
+        # Collect licenses installed by vcpkg.
+        vcpkg_share="$GITHUB_WORKSPACE/build/vcpkg_installed/x86-windows-static/share"
+        if [ -d "$vcpkg_share" ]; then
           for portdir in "$vcpkg_share"/*/; do
             port=$(basename "$portdir")
             if [ -f "${portdir}copyright" ]; then
               cp "${portdir}copyright" "$GITHUB_WORKSPACE/release/licenses/LICENSE-$port.txt"
             fi
           done
-        done
+        fi
 
-    - name: Zip artifacts (Windows)
-      if: runner.os == 'Windows'
+    - name: Zip artifacts
       shell: pwsh
       env:
-        OUTNAME: csgo_gc-${{ matrix.platform || matrix.os }}.zip
+        OUTNAME: csgo_gc-${{ matrix.os }}.zip
       run: |
         $out = Join-Path $env:GITHUB_WORKSPACE $env:OUTNAME
         if (Test-Path $out) { Remove-Item $out -Force }
@@ -443,22 +146,15 @@ jobs:
         Compress-Archive -Path (Join-Path $env:GITHUB_WORKSPACE 'release\*') -DestinationPath $out -Force
         Get-ChildItem $out
 
-    - name: Zip artifacts (non-Windows)
-      if: runner.os != 'Windows'
-      shell: bash
-      run: |
-        OUTNAME="csgo_gc-${{ matrix.platform || matrix.os }}.zip"
-        (cd release && zip -r "../${OUTNAME}" .)
-
     - name: Upload artifact
       uses: actions/upload-artifact@v4
       with:
-        name: artifact-${{ matrix.platform || matrix.os }}
-        path: ${{ github.workspace }}/csgo_gc-${{ matrix.platform || matrix.os }}.zip
+        name: artifact-${{ matrix.os }}
+        path: ${{ github.workspace }}/csgo_gc-${{ matrix.os }}.zip
 
   publish:
     if: github.event_name != 'pull_request'
-    needs: [build, gcmm-coordinator-tests, frad-gc-app]
+    needs: [build, gcmm-coordinator-tests]
     runs-on: ubuntu-latest
     permissions:
       contents: write

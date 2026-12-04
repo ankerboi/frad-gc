@@ -13,6 +13,7 @@ import queue
 import re
 import secrets
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -725,6 +726,257 @@ def inject_items(inv_text, new_entries, indexes_to_replace):
         cleaned_body += '\n'
     new_body = cleaned_body + new_entries
     return inv_text[:body_start] + new_body + inv_text[close_pos:]
+
+
+# ─────────────────────────────────────────────────────────
+# RCON  (live export while CS:GO is open)
+# csgo_gc has a local Source-RCON port (see csgo_gc/config.txt, "rcon" block).
+# Commands used: give_item, remove_item, list_items, save_inventory.
+# ─────────────────────────────────────────────────────────
+
+RCON_ITEMS_FILE = os.path.join(APP_DIR, "frad_rcon_items.json")   # ids we created last time
+
+
+def _gc_config_path(inv_path):
+    return os.path.join(os.path.dirname(os.path.abspath(inv_path)), "config.txt")
+
+
+def _strip_kv_comments(text):
+    return re.sub(r'(?m)(^|\s)//[^\n]*', r'\1', text)
+
+
+def read_rcon_config(inv_path):
+    """Return dict(enabled, host, port, password) from csgo_gc/config.txt."""
+    cfg = {"enabled": False, "host": "127.0.0.1", "port": 37016, "password": ""}
+    try:
+        with open(_gc_config_path(inv_path), "r", encoding="utf-8", errors="replace") as f:
+            text = _strip_kv_comments(f.read())
+    except Exception:
+        return cfg
+    m = re.search(r'"rcon"\s*\{(.*?)\}', text, re.S | re.I)
+    if not m:
+        return cfg
+    kv = {k.lower(): v for k, v in re.findall(r'"([^"]+)"\s+"([^"]*)"', m.group(1))}
+    cfg["enabled"] = kv.get("enabled", "0").strip() == "1"
+    cfg["host"] = kv.get("bind_address", cfg["host"]).strip() or cfg["host"]
+    if cfg["host"] in ("0.0.0.0", "::"):
+        cfg["host"] = "127.0.0.1"
+    try:
+        cfg["port"] = int(kv.get("port", cfg["port"]))
+    except ValueError:
+        pass
+    cfg["password"] = kv.get("password", "")
+    return cfg
+
+
+def ensure_rcon_enabled(inv_path):
+    """Turn RCON on in config.txt (needs a game restart). Returns True if it changed the file."""
+    path = _gc_config_path(inv_path)
+    if not os.path.isfile(path):
+        return False
+    if read_rcon_config(inv_path)["enabled"]:
+        return False
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        import shutil
+        shutil.copy2(path, path + ".bak")
+        m = re.search(r'("rcon"\s*\{)(.*?)(\})', text, re.S | re.I)
+        if m:
+            body = m.group(2)
+            if re.search(r'"enabled"\s+"[^"]*"', body, re.I):
+                body = re.sub(r'("enabled"\s+)"[^"]*"', r'\1"1"', body, count=1, flags=re.I)
+            else:
+                body = '\n\t"enabled" "1"' + body
+            text = text[:m.start()] + m.group(1) + body + m.group(3) + text[m.end():]
+        else:
+            text = text.rstrip() + ('\n"rcon"\n{\n\t"enabled"      "1"\n'
+                                    '\t"bind_address" "127.0.0.1"\n\t"port"         "37016"\n'
+                                    '\t"password"     ""\n}\n')
+        ok, _err = safe_write_inventory(path, text)
+        return ok
+    except Exception:
+        return False
+
+
+class RconError(Exception):
+    pass
+
+
+class GcRcon:
+    """Minimal Source RCON client (size/id/type little-endian packets)."""
+    T_RESP, T_EXEC, T_AUTH = 0, 2, 3
+
+    def __init__(self, host, port, password, timeout=4.0):
+        self.id = 0
+        try:
+            self.s = socket.create_connection((host, port), timeout=timeout)
+        except OSError as e:
+            raise RconError(f"can't reach RCON at {host}:{port} ({e})")
+        self.s.settimeout(timeout)
+        self._send(self.T_AUTH, password)
+        while True:                                   # skip the empty RESPONSE_VALUE, wait for AUTH_RESPONSE
+            rid, typ, _body = self._recv()
+            if typ == self.T_EXEC:                    # AUTH_RESPONSE shares the value 2
+                if rid == -1:
+                    raise RconError("RCON password refused")
+                break
+
+    def _send(self, typ, body):
+        self.id += 1
+        data = body.encode("utf-8") + b"\x00\x00"
+        self.s.sendall(struct.pack("<iii", len(data) + 8, self.id, typ) + data)
+        return self.id
+
+    def _readn(self, n):
+        buf = b""
+        while len(buf) < n:
+            chunk = self.s.recv(n - len(buf))
+            if not chunk:
+                raise RconError("RCON connection closed")
+            buf += chunk
+        return buf
+
+    def _recv(self):
+        try:
+            size = struct.unpack("<i", self._readn(4))[0]
+            data = self._readn(size)
+        except socket.timeout:
+            raise RconError("RCON timed out")
+        rid, typ = struct.unpack("<ii", data[:8])
+        return rid, typ, data[8:-2].decode("utf-8", errors="replace")
+
+    def cmd(self, text):
+        want = self._send(self.T_EXEC, text)
+        while True:
+            rid, typ, body = self._recv()
+            if typ == self.T_RESP and rid == want:
+                return body.strip()
+
+    def close(self):
+        try:
+            self.s.close()
+        except Exception:
+            pass
+
+
+def _parse_ids(text):
+    """Item ids out of an RCON reply: 'id=12', 'ids=12,13', 'itemid: 12' ..."""
+    out = []
+    for m in re.finditer(r'(?:item[_ ]?ids?|ids?)\s*[=:]\s*([\d,\s]+)', text, re.I):
+        out += [int(x) for x in re.findall(r'\d+', m.group(1))]
+    return out
+
+
+def _ids_from_listing(text):
+    ids = set()
+    for line in text.splitlines():
+        got = _parse_ids(line)
+        if not got:
+            m = re.match(r'\s*#?(\d+)\b', line)
+            got = [int(m.group(1))] if m else []
+        ids.update(got)
+    return ids
+
+
+def _load_tracked_ids():
+    try:
+        with open(RCON_ITEMS_FILE, "r", encoding="utf-8") as f:
+            return [int(x) for x in json.load(f).get("ids", [])]
+    except Exception:
+        return []
+
+
+def _save_tracked_ids(ids):
+    try:
+        with open(RCON_ITEMS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"ids": sorted(set(ids))}, f)
+    except Exception:
+        pass
+
+
+def _file_item_ids(inv_path, minimum=9000):
+    """Ids >= 9000 in inventory.txt = the items this editor exported earlier."""
+    try:
+        with open(inv_path, "r", encoding="utf-8") as f:
+            text = f.read()
+    except Exception:
+        return []
+    return [int(x) for x in re.findall(r'(?m)^\s*"(\d+)"\s*$', text) if int(x) >= minimum]
+
+
+def rcon_give_cmd(item):
+    """give_item command for one equipped_items entry (same data the file export uses)."""
+    t = item["type"]
+    if t == "glove":
+        return (f'give_item {item["def_index"]} quality=5 paint={item["finish_cat"]} '
+                f'seed={item["pattern"]} wear={item["wear"]}')
+    if t == "knife":
+        cmd = f'give_item {item["def_index"]} quality=3'
+        if item.get("finish_cat"):
+            cmd += (f' paint={item["finish_cat"]} seed={item.get("pat_val", "0")} '
+                    f'wear={item.get("wear_val", "0.01")}')
+        return cmd
+    if t == "agent":
+        return f'give_item {item["def_index"]} quality=5'
+    return None
+
+
+def rcon_export(inv_path, items):
+    """Replace our previously exported items with `items`, live. Returns (ok, message)."""
+    cfg = read_rcon_config(inv_path)
+    if not cfg["enabled"]:
+        return False, "rcon_off"
+    try:
+        rc = GcRcon(cfg["host"], cfg["port"], cfg["password"])
+    except RconError as e:
+        return False, str(e)
+    new_ids, replies, errors = [], [], []
+    try:
+        st = rc.cmd("status")
+        if "no client gc" in st.lower():
+            return False, "CS:GO's GC isn't ready yet - wait for the main menu and try again."
+
+        # 1) remove what we exported last time
+        old = set(_load_tracked_ids()) | set(_file_item_ids(inv_path))
+        removed = 0
+        for iid in sorted(old):
+            if rc.cmd(f"remove_item {iid}").upper().startswith("OK"):
+                removed += 1
+
+        # 2) add the new items
+        for it in items:
+            cmd = rcon_give_cmd(it)
+            if not cmd:
+                continue
+            before = _ids_from_listing(rc.cmd("list_items 500"))
+            reply = rc.cmd(cmd)
+            replies.append(reply)
+            if not reply.upper().startswith("OK"):
+                errors.append(f'{it.get("name", it["def_index"])}: {reply}')
+                continue
+            got = _parse_ids(reply)
+            if not got:
+                got = sorted(_ids_from_listing(rc.cmd("list_items 500")) - before)
+            new_ids += got
+
+        # 3) write inventory.txt too, so it is still there next launch
+        rc.cmd("save_inventory")
+    except RconError as e:
+        return False, str(e)
+    finally:
+        rc.close()
+
+    _save_tracked_ids(new_ids)
+    ok_n = len(items) - len(errors)
+    msg = f"Exported {ok_n} item(s) live, removed {removed} old."
+    if errors:
+        msg += "\nFailed:\n" + "\n".join(errors)
+    if ok_n and not new_ids:
+        msg += ("\nCouldn't read the new item ids, so the next export can't remove these. "
+                "RCON said: " + (replies[0][:120] if replies else "?"))
+    return not errors, msg
+
 
 
 # ─────────────────────────────────────────────────────────
@@ -1757,8 +2009,14 @@ class CSGOEditor(tk.Tk):
             return
 
         if is_csgo_running():
-            self._show_toast("Close CS:GO before exporting.")
-            self.status_var.set("Export blocked — close CS:GO and try again.")
+            ok, msg = rcon_export(path, self.equipped_items)
+            if msg == "rcon_off":
+                changed = ensure_rcon_enabled(path)
+                msg = ("RCON is " + ("now switched on in csgo_gc/config.txt.\n"
+                                     if changed else "off in csgo_gc/config.txt.\n")
+                       + "Restart CS:GO once, then export again to apply live.")
+            self.status_var.set(msg.splitlines()[0])
+            self._show_toast(msg)
             return
 
         entries = ""
@@ -1816,10 +2074,13 @@ class CSGOEditor(tk.Tk):
             return
 
         n = len(self.equipped_items)
+        extra = ""
+        if ensure_rcon_enabled(path):
+            extra = "\nRCON switched on - next time you can export while CS:GO is open."
         self.status_var.set(f"Exported {n} item(s) to inventory.txt.")
         self._show_toast(
             f"Exported {n} item{'s' if n != 1 else ''} to inventory.txt.\n\n"
-            "Launch CS:GO to see the new loadout."
+            "Launch CS:GO to see the new loadout." + extra
         )
 
 
