@@ -33,7 +33,7 @@ public:
     uint32_t m_appIdOverride{ 4465480 };
     bool m_showCsgoGCServersOnly{ true };
     bool m_overwatchEnabled{ false };
-    bool m_rconEnabled{ false };
+    bool m_rconEnabled{ true };
 
     // Relax the Panorama code.pbin signature check so a repacked frontend loads.
     // Off by default: it patches the game's own frontend module, which only the

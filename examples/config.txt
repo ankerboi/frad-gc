@@ -87,7 +87,7 @@
 // On loopback, an empty password accepts any Source RCON password.
 "rcon"
 {
-	"enabled"		"0"
+	"enabled"		"1"
 	"bind_address"	"127.0.0.1"
 	"port"			"37016"
 	"password"		""
